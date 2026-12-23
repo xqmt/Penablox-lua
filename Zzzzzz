@@ -1,0 +1,995 @@
+-- sk1dsense RECODE (lag-optimized)
+local shotPlayers = {}
+local mainTab = menu.new_tab("penabot", "rbxassetid://10734975692")
+local cfg = {}
+local rageSection = mainTab:new_section("RageBot", "Left")
+cfg.minDamageBindActive = false
+cfg.minDamageBindLast = false
+cfg.lastBindNotify = 0
+cfg.rageEnabled = rageSection:new_toggle("Enable RageBot", true, function(enabled)
+	rage.override_enabled(enabled)
+end)
+cfg.damageHP = rageSection:new_slider("DamageHP", 0, 100, 85, 0, " HP", function(damage)
+	if not cfg.minDamageBindActive then
+		rage.override_min_damage(damage)
+	end
+end)
+cfg.minDamageBind = rageSection:new_keybind("MinDamage Bind", "Hold", "E")
+cfg.minDamageValue = rageSection:new_slider("MinDamage Value", 0, 100, 25, 0, " HP", function(damage)
+	if cfg.minDamageBindActive then
+		rage.override_min_damage(damage)
+		rage.set_hitbox_config("head", { min_damage = damage, hitchance = 1, multipoint = false })
+		rage.set_hitbox_config("chest", { min_damage = damage, hitchance = 1, multipoint = false })
+		rage.set_hitbox_config("pelvis", { min_damage = damage, hitchance = 1, multipoint = false })
+		notify("MinDamage", "Value: " .. damage .. " HP | Wallbang: ON", 1, false)
+	end
+end)
+cfg.hitchance = rageSection:new_slider("Hitchance", 1, 100, 75, 0, "%", function(hitchance)
+	if not cfg.minDamageBindActive then
+		rage.override_hitchance(hitchance)
+	end
+end)
+cfg.forceBaim = rageSection:new_toggle("Force BodyAim", false, function(enabled)
+	if not cfg.minDamageBindActive then
+		rage.override_force_baim(enabled)
+	end
+end)
+cfg.forceSafePoint = rageSection:new_toggle("Force Safe Point", true, function(enabled)
+	if not cfg.minDamageBindActive then
+		rage.override_force_safe_point(enabled)
+	end
+end)
+cfg.targetSelection = rageSection:new_combobox(
+	"Target Selection",
+	{ "Highest damage", "Best hitchance", "Nearest to crosshair", "Lowest health" },
+	"Highest damage",
+	function(selection)
+		if not cfg.minDamageBindActive then
+			rage.override_target_selection(selection)
+		end
+	end
+)
+local hitboxList = { "head", "chest", "pelvis", "legs", "arms" }
+local hitboxLabels = { head = "Head", chest = "Chest", pelvis = "Pelvis", legs = "Legs", arms = "Arms" }
+local defaultPriority = { head = true, chest = true, pelvis = true, legs = false, arms = false }
+cfg.priority = {}
+local function applyHitboxPriority()
+	local priorityList = {}
+	for _, hitbox in ipairs(hitboxList) do
+		if cfg.priority[hitbox] and cfg.priority[hitbox]:get() then
+			table.insert(priorityList, hitbox)
+		end
+	end
+	if #priorityList == 0 then
+		priorityList = { "head" }
+	end
+	rage.override_hitbox_priority(priorityList)
+	rage.override_hitboxes(priorityList)
+end
+for _, hitbox in ipairs(hitboxList) do
+	cfg.priority[hitbox] = rageSection:new_toggle("Priority: " .. hitboxLabels[hitbox], defaultPriority[hitbox])
+end
+for _, hitbox in ipairs(hitboxList) do
+	cfg.priority[hitbox]:set_callback(applyHitboxPriority)
+end
+applyHitboxPriority()
+
+local antiAimSection = mainTab:new_section("AntiAim", "Left")
+cfg.aaEnabled = antiAimSection:new_toggle("Enable AntiAim", true)
+cfg.pitch = antiAimSection:new_combobox("Pitch", { "Down", "Up", "Zero", "Disabled" }, "Down")
+cfg.yaw = antiAimSection:new_slider("Yaw", -180, 180, 180, 0, "\176")
+cfg.desync = antiAimSection:new_toggle("Enable Desync", true)
+cfg.desyncValue = antiAimSection:new_slider("Desync Value", 30, 86, 86, 0, "\176")
+cfg.desyncSpeed = antiAimSection:new_slider("Desync Flip", 50, 1000, 150, 0, " ms", function(speedMs)
+	cfg.desyncDelay = speedMs / 1000
+end)
+cfg.desyncDelay = 0.15
+cfg.jitter = antiAimSection:new_slider("Jitter", 0, 60, 25, 0, "\176")
+cfg.jitterFrequency = antiAimSection:new_slider("Jitter Freq", 1, 20, 3, 0, " Hz")
+cfg.inverterBind = antiAimSection:new_keybind("Inverter", "Toggle", "F")
+cfg.inverterOffset = 0
+cfg.inverterLastState = false
+local inverterOffsets = { 90, 0, -90, 0 }
+local inverterIndex = 0
+
+local autoStopSection = mainTab:new_section("AutoStop", "Right")
+cfg.autoStop = autoStopSection:new_toggle("Enable AutoStop", true)
+cfg.autoStopMode = autoStopSection:new_combobox("Mode", { "Always", "Smart", "Legit" }, "Smart")
+cfg.autoStopHC = autoStopSection:new_slider("Smart Min Hitchance", 1, 100, 60, 0, "%")
+local autoStopState = { stopping = false, originalSpeed = 16, holdUntil = 0 }
+local cachedServerNoSpread = false
+local lastServerInfoCheck = 0
+
+local function getHumanoid()
+	local localPlayer = entity.get_local_player()
+	if not localPlayer or not localPlayer.Character then
+		return nil
+	end
+	return localPlayer.Character:FindFirstChildOfClass("Humanoid")
+end
+local function restoreWalkSpeed()
+	if not autoStopState.stopping then
+		return
+	end
+	local humanoid = getHumanoid()
+	if humanoid then
+		humanoid.WalkSpeed = autoStopState.originalSpeed
+	end
+	autoStopState.stopping = false
+end
+local function updateAutoStop(now)
+	if not cfg.autoStop:get() then
+		restoreWalkSpeed()
+		return
+	end
+	if now - lastServerInfoCheck > 2.0 then
+		lastServerInfoCheck = now
+		local ok, serverInfo = pcall(client.get_server_info)
+		cachedServerNoSpread = (ok and serverInfo and serverInfo.nospread) and true or false
+	end
+	if cachedServerNoSpread then
+		restoreWalkSpeed()
+		return
+	end
+	local humanoid = getHumanoid()
+	if not humanoid or humanoid.Health <= 0 then
+		autoStopState.stopping = false
+		return
+	end
+	local target = rage.get_target()
+	local shouldStop = false
+	if target then
+		local mode = cfg.autoStopMode:get()
+		if mode == "Always" then
+			shouldStop = true
+		elseif mode == "Smart" then
+			if autoStopState.stopping then
+				shouldStop = true
+			else
+				shouldStop = (target.hitchance or 100) < cfg.autoStopHC:get()
+			end
+		elseif mode == "Legit" then
+			shouldStop = input.is_mouse_down(1)
+		end
+	end
+	if shouldStop then
+		if not autoStopState.stopping then
+			autoStopState.originalSpeed = humanoid.WalkSpeed
+			autoStopState.stopping = true
+		end
+		humanoid.WalkSpeed = 0
+		autoStopState.holdUntil = now + 0.15
+	elseif autoStopState.stopping and now > autoStopState.holdUntil then
+		restoreWalkSpeed()
+	end
+end
+
+local profilesSection = mainTab:new_section("Profiles", "Right")
+local function loadProfile(profile)
+	ui.set(cfg.rageEnabled, profile.rage_enabled)
+	ui.set(cfg.damageHP, profile.damage_hp)
+	ui.set(cfg.minDamageValue, profile.min_damage)
+	ui.set(cfg.hitchance, profile.hitchance)
+	ui.set(cfg.forceBaim, profile.force_baim)
+	ui.set(cfg.forceSafePoint, profile.force_safe_point)
+	for _, hitbox in ipairs(hitboxList) do
+		ui.set(cfg.priority[hitbox], profile.priority[hitbox] or false)
+	end
+	applyHitboxPriority()
+	rage.override_min_damage(profile.damage_hp)
+	rage.override_hitchance(profile.hitchance)
+	rage.override_force_safe_point(profile.force_safe_point)
+	rage.override_force_baim(profile.force_baim)
+	rage.override_target_selection(profile.target_selection)
+	rage.override_hitboxes(profile.hitboxes)
+	rage.override_hitbox_priority(profile.hitboxes)
+	if profile.hitbox_configs then
+		for hitbox, hitboxCfg in pairs(profile.hitbox_configs) do
+			rage.set_hitbox_config(hitbox, hitboxCfg)
+		end
+	end
+	ui.set(cfg.pitch, profile.pitch)
+	ui.set(cfg.yaw, profile.yaw)
+	ui.set(cfg.desync, profile.desync)
+	ui.set(cfg.desyncValue, profile.desync_value)
+	ui.set(cfg.desyncSpeed, profile.desync_speed)
+	ui.set(cfg.jitter, profile.jitter)
+	cfg.inverterOffset = profile.inverter_offset or 0
+	inverterIndex = 0
+	notify("Profile", profile.name .. " loaded", 2, true)
+end
+profilesSection:new_button("NS", function()
+	loadProfile({
+		name = "NS", rage_enabled = true, damage_hp = 30, min_damage = 25, hitchance = 100,
+		force_baim = false, force_safe_point = false, target_selection = "Best hitchance",
+		priority = { head = true, chest = false, pelvis = false, legs = false, arms = false },
+		hitboxes = { "head" },
+		hitbox_configs = { head = { min_damage = 25, hitchance = 100, multipoint = true } },
+		pitch = "Down", yaw = 180, desync = true, desync_value = 86, desync_speed = 100, jitter = 25,
+	})
+end)
+profilesSection:new_button("Default_1337", function()
+	loadProfile({
+		name = "Default_1337", rage_enabled = true, damage_hp = 85, min_damage = 35, hitchance = 75,
+		force_baim = false, force_safe_point = true, target_selection = "Highest damage",
+		priority = { head = true, chest = true, pelvis = true, legs = false, arms = false },
+		hitboxes = { "head", "chest", "pelvis" },
+		hitbox_configs = {
+			head = { min_damage = 85, hitchance = 75, multipoint = true },
+			chest = { min_damage = 85, hitchance = 75, multipoint = true },
+			pelvis = { min_damage = 85, hitchance = 75, multipoint = true },
+		},
+		pitch = "Zero", yaw = 180, desync = true, desync_value = 86, desync_speed = 150, jitter = 15,
+	})
+end)
+profilesSection:new_button("SpreadHVH", function()
+	loadProfile({
+		name = "SpreadHVH", rage_enabled = true, damage_hp = 100, min_damage = 50, hitchance = 60,
+		force_baim = false, force_safe_point = false, target_selection = "Highest damage",
+		priority = { head = true, chest = true, pelvis = true, legs = true, arms = true },
+		hitboxes = { "head", "chest", "pelvis", "legs", "arms" },
+		hitbox_configs = {
+			head = { min_damage = 100, hitchance = 60, multipoint = true },
+			chest = { min_damage = 100, hitchance = 60, multipoint = true },
+			pelvis = { min_damage = 100, hitchance = 60, multipoint = true },
+			legs = { min_damage = 100, hitchance = 60, multipoint = true },
+			arms = { min_damage = 100, hitchance = 60, multipoint = true },
+		},
+		pitch = "Down", yaw = 180, desync = true, desync_value = 86, desync_speed = 80, jitter = 30,
+	})
+end)
+profilesSection:new_button("V2", function()
+	loadProfile({
+		name = "V2", rage_enabled = true, damage_hp = 60, min_damage = 25, hitchance = 50,
+		force_baim = false, force_safe_point = true, target_selection = "Best hitchance",
+		priority = { head = true, chest = true, pelvis = false, legs = false, arms = false },
+		hitboxes = { "head", "chest" },
+		hitbox_configs = {
+			head = { min_damage = 60, hitchance = 50, multipoint = true },
+			chest = { min_damage = 60, hitchance = 50, multipoint = true },
+		},
+		pitch = "Zero", yaw = 90, desync = true, desync_value = 60, desync_speed = 300, jitter = 10,
+	})
+end)
+
+task.spawn(function()
+	local desyncFlip = true
+	local lastVal = nil
+	while true do
+		local baseDelay = cfg.desyncDelay or 0.15
+		task.wait(baseDelay * (0.95 + math.random() * 0.10))
+		if cfg.desync:get() and cfg.aaEnabled:get() then
+			local desyncValue = cfg.desyncValue:get()
+			local signed = desyncFlip and desyncValue or -desyncValue
+			if signed ~= lastVal then
+				aa.override_desync(signed, -signed)
+				lastVal = signed
+			end
+			desyncFlip = not desyncFlip
+		else
+			lastVal = nil
+		end
+	end
+end)
+
+local function normalizeYaw(yaw)
+	yaw = yaw % 360
+	if yaw > 180 then yaw = yaw - 360 end
+	return yaw
+end
+
+local activeJitterAmp = 0
+local activeJitterFreq = 3
+local jitterModifierEnabled = false
+local function jitterYawModifier()
+	return math.sin(globals.curtime() * activeJitterFreq) * activeJitterAmp
+end
+
+local lastAAState = { pitch = nil, yaw = nil, desync = nil, desyncVal = nil, jitterMod = nil }
+events.on_tick(function(_)
+	local now = globals.realtime()
+	updateAutoStop(now)
+
+	local bindState = cfg.minDamageBind:get()
+	if bindState ~= cfg.minDamageBindLast then
+		cfg.minDamageBindLast = bindState
+		cfg.minDamageBindActive = bindState
+		if bindState then
+			local minDamage = cfg.minDamageValue:get()
+			rage.override_min_damage(minDamage)
+			rage.override_force_safe_point(false)
+			rage.override_force_baim(false)
+			rage.override_hitchance(1)
+			rage.override_hitbox_priority({ "head", "chest", "pelvis", "legs", "arms" })
+			rage.override_hitboxes({ "head", "chest", "pelvis", "legs", "arms" })
+			rage.set_hitbox_config("head", { min_damage = minDamage, hitchance = 1, multipoint = false })
+			rage.set_hitbox_config("chest", { min_damage = minDamage, hitchance = 1, multipoint = false })
+			rage.set_hitbox_config("pelvis", { min_damage = minDamage, hitchance = 1, multipoint = false })
+			cfg.lastBindNotify = now
+			notify("MinDamage", "BIND ACTIVE | " .. minDamage .. " HP | WALLBANG: ON", 2, true)
+		else
+			local dmg = cfg.damageHP:get()
+			rage.override_min_damage(dmg)
+			rage.override_hitchance(cfg.hitchance:get())
+			rage.override_force_safe_point(cfg.forceSafePoint:get())
+			rage.override_force_baim(cfg.forceBaim:get())
+			applyHitboxPriority()
+			notify("MinDamage", "Bind released | Normal mode | " .. dmg .. " HP", 1, false)
+		end
+	end
+	if cfg.minDamageBindActive and (now - cfg.lastBindNotify > 3) then
+		cfg.lastBindNotify = now
+		notify("MinDamage", "ACTIVE | " .. cfg.minDamageValue:get() .. " HP | WALLBANG: ON", 1, false)
+	end
+
+	local inverterState = cfg.inverterBind:get()
+	if inverterState ~= cfg.inverterLastState then
+		cfg.inverterLastState = inverterState
+		inverterIndex = (inverterIndex % 4) + 1
+		cfg.inverterOffset = inverterOffsets[inverterIndex]
+		notify("Inverter", "Offset: " .. cfg.inverterOffset .. "\176", 1, false)
+	end
+
+	if not cfg.aaEnabled:get() then
+		if lastAAState.pitch ~= "OFF" then
+			aa.reset()
+			lastAAState.pitch = "OFF"
+			jitterModifierEnabled = false
+		end
+		return
+	end
+
+	local pitch = cfg.pitch:get()
+	if pitch ~= lastAAState.pitch then
+		aa.override_pitch(pitch)
+		lastAAState.pitch = pitch
+	end
+	local yaw = normalizeYaw(cfg.yaw:get() + cfg.inverterOffset)
+	if yaw ~= lastAAState.yaw then
+		aa.override_yaw(yaw, "camera")
+		lastAAState.yaw = yaw
+	end
+
+	local desyncOn = cfg.desync:get()
+	local desyncVal = desyncOn and cfg.desyncValue:get() or false
+	if desyncOn ~= lastAAState.desync or desyncVal ~= lastAAState.desyncVal then
+		aa.override_body_yaw(desyncOn)
+		if desyncOn then
+			aa.override_desync_limits(desyncVal, desyncVal)
+		end
+		lastAAState.desync = desyncOn
+		lastAAState.desyncVal = desyncVal
+	end
+
+	local jitter = cfg.jitter:get()
+	if jitter and jitter > 0 then
+		activeJitterAmp = jitter
+		activeJitterFreq = cfg.jitterFrequency:get()
+		if not jitterModifierEnabled then
+			aa.override_yaw_modifier(jitterYawModifier)
+			jitterModifierEnabled = true
+		end
+	elseif jitterModifierEnabled then
+		aa.override_yaw_modifier("Disabled")
+		jitterModifierEnabled = false
+	end
+end)
+
+client.set_event_callback("aim_hit", function(event)
+	if event and event.id then
+		shotPlayers[event.id] = nil
+	end
+end)
+client.set_event_callback("aim_fire", function(_)
+	if cfg.autoStop:get() then
+		local humanoid = getHumanoid()
+		if humanoid then
+			if not autoStopState.stopping then
+				autoStopState.originalSpeed = humanoid.WalkSpeed
+				autoStopState.stopping = true
+			end
+			humanoid.WalkSpeed = 0
+			autoStopState.holdUntil = globals.realtime() + 0.15
+		end
+	end
+end)
+
+local clanTagTab = menu.new_tab("ClanTag", "rbxassetid://10734975692")
+local clanTagSection = clanTagTab:new_section("ClanTag", "Left")
+local clanTagEnabled = true
+local clanTagStyle = "flash"
+local clanTagSpeed = 0.25
+local clanTagFrames = {
+	sk1dsense_frames = { "s", "sk", "sk1", "sk1d", "sk1ds", "sk1dse", "sk1dsen", "sk1dsens", "sk1dsense", "sk1dsense.lua", "sk1dsense", "sk1dsens", "sk1dsen", "sk1dse", "sk1ds", "sk1d", "sk1", "sk", "s", "" },
+	sk1dm0vm3ntz_frames = { "s", "sk", "sk1", "sk1d", "sk1dm", "sk1dm0", "sk1dm0v", "sk1dm0vm", "sk1dm0vm3", "sk1dm0vm3n", "sk1dm0vm3nt", "sk1dm0vm3ntz", "sk1dm0vm3ntz.lua", "sk1dm0vm3ntz", "sk1dm0vm3nt", "sk1dm0vm3n", "sk1dm0vm3", "sk1dm0vm", "sk1dm0v", "sk1dm0", "sk1dm", "sk1d", "sk1", "sk", "s", "" },
+	flash = { "SK1DSENSE.LUA", "sk1dsense.lua", "Sk1dsense.lua", "sk1dsense.lua", "SK1DSENSE.lua", "sk1dsense.LUA", "" },
+	pulse = { "sk1dsense.lua", "sk1dsense", "sk1dsens", "sk1dsen", "sk1dse", "sk1ds", "sk1d", "sk1ds", "sk1dse", "sk1dsen", "sk1dsens", "sk1dsense", "sk1dsense.lua", "" },
+	glitch = { "sk1dsense.lua", "sk1dsens3.lua", "sk1d.sense.lua", "sk1dsense.lua", "sk1d|sense.lua", "sk1dsens@.lua", "sk1ds3nse.lua", "sk1dsense.lua", "" },
+}
+local clanTagStyles = { "static", "marquee", "typewriter", "sk1dsense_frames", "sk1dm0vm3ntz_frames", "flash", "pulse", "glitch" }
+local function applyClanTag()
+	if not clanTagEnabled then
+		clantag.reset()
+		return
+	end
+	local frames = clanTagFrames[clanTagStyle]
+	if frames then
+		clantag.set_frames(frames, clanTagSpeed)
+	else
+		clantag.set("sk1dsense.lua", clanTagStyle, clanTagSpeed)
+	end
+end
+clanTagSection:new_toggle("Enable ClanTag", true, function(enabled) clanTagEnabled = enabled; applyClanTag() end)
+clanTagSection:new_combobox("Style", clanTagStyles, "flash", function(style) clanTagStyle = style; applyClanTag() end)
+clanTagSection:new_slider("Speed", 5, 200, 25, 0, "%", function(speed) clanTagSpeed = speed / 100; applyClanTag() end)
+task.spawn(function() task.wait(1); applyClanTag() end)
+
+client.set_event_callback("shutdown", function()
+	restoreWalkSpeed()
+	aa.reset()
+	rage.reset()
+	clantag.reset()
+end)
+
+-- ===== Integrated prediction resolver module (lag-optimized) =====
+do
+	local _a = menu.new_tab("prediction", "rbxassetid://10734975692")
+	local _b = _a:new_section("Core", "Left")
+	local _c = _a:new_section("Analysis", "Right")
+	local _d = _a:new_section("Display", "Right")
+	local _e = _b:new_toggle("Enable prediction", true)
+	local _f = _b:new_toggle("Head Only", true)
+	local _g = _b:new_toggle("Disable Engine Resolver", true)
+	local _h = _b:new_toggle("Force Pitch Correction", false)
+	local _i = _b:new_toggle("High Priority", false)
+	local _j = _b:new_toggle("Force Safe Point", false)
+	local _k = _b:new_combobox("Primary Mode", { "Mixed", "Adaptive", "Brute Force", "LBY/Twist", "Desync Inverse", "Freestanding" }, "Mixed")
+	local _l = _b:new_combobox("Angle Sequence", { "Standard", "Extended", "Aggressive", "Conservative" }, "Standard")
+	local _m = _b:new_combobox("Jitter Response", { "Lock Large", "Alternate", "Ignore Small", "Spin Counter" }, "Lock Large")
+	local _n = _b:new_slider("Max Candidates", 1, 8, 5, 0, "")
+	local _o = _b:new_slider("Cache Ticks", 0, 20, 4, 0, "t")
+	local _p = _b:new_slider("Scan Interval", 1, 10, 2, 0, "t")
+	local _q = _c:new_slider("Hit Memory", 1, 60, 10, 0, "s")
+	local _r = _c:new_slider("Miss Penalty", 0, 100, 40, 0, "%")
+	local _s = _c:new_toggle("Damage Scoring", true)
+	local _t = _c:new_toggle("Hitchance Scoring", true)
+	local _u = _c:new_toggle("Line Of Sight Scoring", true)
+	local _v = _c:new_toggle("AnimState Analysis", true)
+	local _w = _c:new_toggle("Velocity Analysis", true)
+	local _x = _c:new_toggle("Desync Analysis", true)
+	local _y = _c:new_toggle("LBY Analysis", true)
+	local _z = _c:new_toggle("Freestanding Bias", true)
+	local _A = _d:new_toggle("Stats HUD", true)
+	local _B = _d:new_slider("HUD X", 0, 1920, 20, 0, "px")
+	local _C = _d:new_slider("HUD Y", 0, 1080, 420, 0, "px")
+
+	local _D = {
+		Standard = { 0, 58, -58, 86, -86, 30, -30 },
+		Extended = { 0, 15, -15, 30, -30, 45, -45, 58, -58, 72, -72, 86, -86 },
+		Aggressive = { 86, -86, 58, -58, 72, -72, 30, -30, 0 },
+		Conservative = { 0, 30, -30, 58, -58 },
+	}
+	local ALL_HITBOXES = { "head", "chest", "pelvis", "arms", "legs" }
+	local HEAD_ONLY_HITBOX = { "head" }
+
+	local _E = {}
+	local _F = {}
+	local _G = { shots = 0, hits = 0, misses = 0, resolver_misses = 0, angles = {} }
+	local _H = false
+	local _I = nil
+	local _J = {}
+
+	-- Ray budget per tick (prevents O(N^2) lag spikes in crowded servers)
+	local MAX_RAYS_PER_TICK = 10
+	local raysUsedThisTick = 0
+
+	local function _K(a)
+		a = (a or 0) % 360
+		return a > 180 and (a - 360) or a
+	end
+	local function _M(v, lo, hi)
+		return v < lo and lo or (v > hi and hi or v)
+	end
+	local function _Q(v)
+		return math.floor((v or 0) / 5 + 0.5) * 5
+	end
+	local function _W(arr, val, maxLen)
+		arr[#arr + 1] = val
+		if #arr > maxLen then table.remove(arr, 1) end
+	end
+	local function _ba(arr, target)
+		for i = 1, #arr do
+			if arr[i] == target then return true end
+		end
+		return false
+	end
+
+	local function _br()
+		local lp = entity.get_local_player()
+		return lp and entity.get_player_hitbox_position(lp, "head") or nil
+	end
+	local function _bt()
+		local ok, eye = pcall(client.eye_position)
+		return (ok and eye) or _br()
+	end
+	local function _bw(a, b, now)
+		if not a or not b then return nil end
+		if raysUsedThisTick >= MAX_RAYS_PER_TICK then return nil end
+		raysUsedThisTick = raysUsedThisTick + 1
+		local ok, res = pcall(trace.line, a, b)
+		return ok and res or nil
+	end
+
+	local function _bz(enemy, rec, now)
+		if rec.free_cache_until and now < rec.free_cache_until then
+			return rec.free_cache or 0
+		end
+		local eye = _I or _br()
+		local head = entity.get_player_hitbox_position(enemy, "head")
+		if not eye or not head then return 0 end
+		local dx, dz = head.X - eye.X, head.Z - eye.Z
+		local dist = math.sqrt(dx * dx + dz * dz)
+		if dist < 0.5 then return 0 end
+		local nx, nz = dx / dist, dz / dist
+		local px, pz = -nz, nx
+		local r1 = _bw(eye, Vector3.new(head.X + px * 1.2, head.Y, head.Z + pz * 1.2), now) or 1
+		local r2 = _bw(eye, Vector3.new(head.X - px * 1.2, head.Y, head.Z - pz * 1.2), now) or 1
+		local bias = 0
+		if math.abs(r1 - r2) >= 0.05 then
+			bias = (r1 > r2) and 1 or -1
+		end
+		rec.free_cache = bias
+		rec.free_cache_until = now + 0.35
+		return bias
+	end
+
+	local function _bJ(slot)
+		local rec = _E[slot]
+		if not rec then
+			rec = {
+				misses = 0, hits = 0, last_angle = 0, last_hit_angle = nil,
+				last_hit_time = 0, last_miss_time = 0, bad = {},
+				hist_eye = {}, hist_goal = {}, hist_torso = {},
+				last_eye = nil, last_goal = nil, last_torso = nil,
+				jitter = false, spin = false, spin_dir = 0, stationary = false,
+				cache_angle = nil, cache_until = 0, confidence = 0,
+				last_seen = globals.realtime(), last_scan = -999,
+				free_cache = 0, free_cache_until = 0,
+				plist_cache = {}, player = nil,
+			}
+			_E[slot] = rec
+		end
+		return rec
+	end
+
+	local function _bM(rec, anim, info)
+		local eyeY = anim and anim.eye_angles_y
+		if eyeY then
+			if rec.last_eye then _W(rec.hist_eye, _K(eyeY - rec.last_eye), 16) end
+			rec.last_eye = eyeY
+		end
+		local goalY = anim and anim.goal_feet_yaw
+		if goalY then
+			if rec.last_goal then _W(rec.hist_goal, _K(goalY - rec.last_goal), 16) end
+			rec.last_goal = goalY
+		end
+		local torsoY = anim and anim.torso_yaw
+		if torsoY then
+			if rec.last_torso then _W(rec.hist_torso, _K(torsoY - rec.last_torso), 16) end
+			rec.last_torso = torsoY
+		end
+		local flips, prev, sum = 0, nil, 0
+		for i = 1, #rec.hist_eye do
+			local d = rec.hist_eye[i]
+			sum = sum + d
+			if math.abs(d) > 20 then
+				if prev and ((d > 0) ~= (prev > 0)) then flips = flips + 1 end
+				prev = d
+			end
+		end
+		rec.jitter = flips >= 3
+		if sum > 120 then rec.spin_dir, rec.spin = 1, true
+		elseif sum < -120 then rec.spin_dir, rec.spin = -1, true
+		else rec.spin_dir, rec.spin = 0, false end
+		rec.stationary = info and ((info.speed or 0) < 4 and not info.is_in_air) or false
+	end
+
+	local function _bm(out, angle, rec, maxLen, jitterMode, useJitter)
+		if angle == nil or #out >= maxLen then return end
+		angle = math.floor(_M(_K(angle), -86, 86) + 0.5)
+		if math.abs(angle) < 1 then angle = 0 end
+		if rec.bad[_Q(angle)] then return end
+		if useJitter then
+			local absA = math.abs(angle)
+			if jitterMode == "Lock Large" and absA < 45 then return end
+			if jitterMode == "Ignore Small" and absA < 20 then return end
+			if jitterMode == "Spin Counter" and absA < 30 then return end
+		end
+		if not _ba(out, angle) then out[#out + 1] = angle end
+	end
+
+	local function _cG(rec, player, key, val)
+		if rec.plist_cache[key] == val then return end
+		rec.plist_cache[key] = val
+		pcall(plist.set, player, key, val)
+	end
+	local function _cK(player, rec)
+		if rec then rec.plist_cache = {} end
+		pcall(plist.reset, player)
+	end
+	local function _cM()
+		for _, rec in pairs(_E) do
+			if rec.player then _cK(rec.player, rec) end
+		end
+	end
+
+	local function _cp(enemy, info, anim, rec, sCfg, now)
+		local maxC = sCfg.maxCandidates
+		local out = {}
+		local seq = _D[sCfg.seq] or _D.Standard
+		local mode = sCfg.mode
+		local pref = {}
+
+		if mode ~= "Brute Force" then
+			if sCfg.anim and anim then
+				if anim.eye_angles_y and anim.goal_feet_yaw then
+					_bm(pref, anim.goal_feet_yaw - anim.eye_angles_y, rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+				if anim.eye_angles_y and anim.torso_yaw then
+					_bm(pref, anim.torso_yaw - anim.eye_angles_y, rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+				if sCfg.desync and math.abs(anim.desync or 0) > 4 then
+					_bm(pref, -(anim.desync or 0), rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+			end
+			if sCfg.lby then
+				local okL, lby = pcall(entity.get_player_lby_deg, enemy)
+				local okT, twist = pcall(entity.get_player_twist_deg, enemy)
+				local yaw = info and info.yaw
+				if okL and lby and yaw then _bm(pref, lby - yaw, rec, 8, sCfg.jitterMode, rec.jitter) end
+				if okT and twist and math.abs(twist) > 8 then _bm(pref, -twist, rec, 8, sCfg.jitterMode, rec.jitter) end
+			end
+			if sCfg.vel and info then
+				if info.is_in_air or (info.speed or 0) > 110 then
+					_bm(pref, 0, rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+				if info.is_crouching then
+					_bm(pref, 0, rec, 8, sCfg.jitterMode, rec.jitter)
+					_bm(pref, 30, rec, 8, sCfg.jitterMode, rec.jitter)
+					_bm(pref, -30, rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+			end
+			if sCfg.freeBias then
+				local b = _bz(enemy, rec, now)
+				if b > 0 then
+					_bm(pref, 58, rec, 8, sCfg.jitterMode, rec.jitter)
+					_bm(pref, 86, rec, 8, sCfg.jitterMode, rec.jitter)
+				elseif b < 0 then
+					_bm(pref, -58, rec, 8, sCfg.jitterMode, rec.jitter)
+					_bm(pref, -86, rec, 8, sCfg.jitterMode, rec.jitter)
+				end
+			end
+			if rec.last_hit_angle and (now - rec.last_hit_time) <= sCfg.hitMem then
+				_bm(pref, rec.last_hit_angle, rec, 8, sCfg.jitterMode, rec.jitter)
+			end
+			if rec.spin_dir > 0 then
+				_bm(pref, -72, rec, 8, sCfg.jitterMode, rec.jitter)
+				_bm(pref, -58, rec, 8, sCfg.jitterMode, rec.jitter)
+			elseif rec.spin_dir < 0 then
+				_bm(pref, 72, rec, 8, sCfg.jitterMode, rec.jitter)
+				_bm(pref, 58, rec, 8, sCfg.jitterMode, rec.jitter)
+			end
+		end
+
+		if mode == "Desync Inverse" and sCfg.anim and anim then
+			if sCfg.desync then _bm(out, -(anim.desync or 0), rec, maxC, sCfg.jitterMode, rec.jitter) end
+			if anim.eye_angles_y and anim.goal_feet_yaw then
+				_bm(out, anim.goal_feet_yaw - anim.eye_angles_y, rec, maxC, sCfg.jitterMode, rec.jitter)
+			end
+		elseif mode == "Freestanding" then
+			local b = _bz(enemy, rec, now)
+			if b > 0 then _bm(out, 58, rec, maxC, sCfg.jitterMode, rec.jitter); _bm(out, 86, rec, maxC, sCfg.jitterMode, rec.jitter)
+			elseif b < 0 then _bm(out, -58, rec, maxC, sCfg.jitterMode, rec.jitter); _bm(out, -86, rec, maxC, sCfg.jitterMode, rec.jitter) end
+		end
+
+		for i = 1, #pref do _bm(out, pref[i], rec, maxC, sCfg.jitterMode, rec.jitter) end
+		if mode == "Brute Force" then
+			for i = 1, #seq do _bm(out, seq[i], rec, maxC, sCfg.jitterMode, rec.jitter) end
+		else
+			local i = 1
+			while #out < maxC and i <= #seq do
+				_bm(out, seq[i], rec, maxC, sCfg.jitterMode, rec.jitter)
+				i = i + 1
+			end
+		end
+		if #out == 0 then
+			rec.bad = {}
+			for i = 1, math.min(#seq, maxC) do _bm(out, seq[i], rec, maxC, sCfg.jitterMode, false) end
+		end
+		if #out == 0 then out[1] = 0 end
+		return out
+	end
+
+	local function _cP(enemy, angle, eye, rec, sCfg, baseDmg, baseHC, losBonus, now)
+		local score = 80
+		if sCfg.dmg and baseDmg then
+			score = score + math.min(baseDmg, 130) * 0.45
+		end
+		if sCfg.hc and baseHC then
+			score = score + baseHC * 0.35
+		end
+		if sCfg.los and losBonus then
+			score = score + losBonus
+		end
+		if rec.last_hit_angle and _Q(rec.last_hit_angle) == _Q(angle) and (now - rec.last_hit_time) <= sCfg.hitMem then
+			score = score + 55
+		end
+		if rec.bad[_Q(angle)] then score = score - sCfg.missPen end
+		if rec.stationary and math.abs(angle) < 10 then score = score + 10 end
+		if rec.jitter and math.abs(angle) > 45 then score = score + 15 end
+		if (rec.spin_dir > 0 and angle < 0) or (rec.spin_dir < 0 and angle > 0) then score = score + 12 end
+		return score
+	end
+
+	local function _db(enemy, rec, angle, sCfg)
+		rec.last_angle = angle
+		_cG(rec, enemy, "Force body yaw", true)
+		_cG(rec, enemy, "Override yaw offset", angle)
+		_cG(rec, enemy, "Override resolver", not sCfg.disableEngineRes)
+		_cG(rec, enemy, "Override hitboxes", sCfg.headOnly and HEAD_ONLY_HITBOX or ALL_HITBOXES)
+		_cG(rec, enemy, "High priority", sCfg.highPrio)
+		_cG(rec, enemy, "Override safe point", sCfg.forceSafe and "Force" or false)
+		if sCfg.forcePitch then
+			local ok, pitch = pcall(entity.get_prop, enemy, "eye_angles_x")
+			if ok and type(pitch) == "number" and math.abs(pitch) > 55 then
+				_cG(rec, enemy, "Force pitch", true)
+				_cG(rec, enemy, "Force pitch value", 0)
+			else
+				_cG(rec, enemy, "Force pitch", false)
+			end
+		else
+			_cG(rec, enemy, "Force pitch", false)
+		end
+	end
+
+	local function _dh()
+		_e:set(true, true); _f:set(true, true); _g:set(true, true)
+		_h:set(false, true); _i:set(false, true); _j:set(false, true)
+		_k:set("Mixed", true); _l:set("Standard", true); _m:set("Lock Large", true)
+		_n:set(5, true); _o:set(4, true); _p:set(2, true); _q:set(10, true); _r:set(40, true)
+		_s:set(true, true); _t:set(true, true); _u:set(true, true)
+		_v:set(true, true); _w:set(true, true); _x:set(true, true); _y:set(true, true); _z:set(true, true)
+		_A:set(true, true); _B:set(20, true); _C:set(420, true)
+	end
+	_dh()
+	_d:new_button("Reset Stats", function() _G = { shots = 0, hits = 0, misses = 0, resolver_misses = 0, angles = {} } end)
+	_d:new_button("Clear Overrides", _cM)
+
+	local tickCounter = 0
+	events.on_tick(function(_)
+		tickCounter = tickCounter + 1
+		raysUsedThisTick = 0
+		if not _e:get() then
+			if _H then _cM(); _H = false end
+			return
+		end
+		_H = true
+
+		local okE, enemies = pcall(entity.get_enemies)
+		if not okE or not enemies then return end
+
+		local now = globals.realtime()
+		local sCfg = {
+			headOnly = _f:get(),
+			disableEngineRes = _g:get(),
+			forcePitch = _h:get(),
+			highPrio = _i:get(),
+			forceSafe = _j:get(),
+			mode = _k:get(),
+			seq = _l:get(),
+			jitterMode = _m:get(),
+			maxCandidates = _M(_n:get(), 1, 8),
+			cacheSec = _M(_o:get(), 0, 20) * 0.05,
+			scanInterval = _M(_p:get(), 1, 10),
+			hitMem = _q:get(),
+			missPen = _r:get(),
+			dmg = _s:get(),
+			hc = _t:get(),
+			los = _u:get(),
+			anim = _v:get(),
+			vel = _w:get(),
+			desync = _x:get(),
+			lby = _y:get(),
+			freeBias = _z:get(),
+		}
+
+		local seen = {}
+		_I = _bt()
+
+		for i = 1, #enemies do
+			local enemy = enemies[i]
+			local okS, slot = pcall(entity.get_player_slot, enemy)
+			slot = (okS and slot) or enemy
+			seen[slot] = true
+
+			local rec = _bJ(slot)
+			rec.player = enemy
+			rec.last_seen = now
+
+			local okA, alive = pcall(entity.is_alive, enemy)
+			if not okA or not alive then
+				_cK(enemy, rec)
+				rec.cache_angle = nil
+			else
+				local okInfo, info = pcall(entity.get_info, enemy)
+				info = okInfo and info or nil
+				local anim = nil
+				if sCfg.anim then
+					local okAnim, a = pcall(entity.get_anim_state, enemy)
+					anim = okAnim and a or nil
+				end
+				_bM(rec, anim, info)
+
+				if rec.misses > 0 and (now - rec.last_miss_time) > 12 then
+					rec.misses = 0
+					rec.bad = {}
+				end
+
+				if rec.cache_angle and now < rec.cache_until and not rec.jitter and (tickCounter - rec.last_scan < sCfg.scanInterval) then
+					_db(enemy, rec, rec.cache_angle, sCfg)
+				else
+					rec.last_scan = tickCounter
+					local cands = _cp(enemy, info, anim, rec, sCfg, now)
+
+					-- Query damage/hc/los ONCE per enemy (not per candidate)
+					local baseDmg, baseHC, losBonus = nil, nil, nil
+					if sCfg.dmg and _I then
+						local okD, d = pcall(rage.get_damage, _I, enemy, "head")
+						if okD then baseDmg = d or 0 end
+					end
+					if sCfg.hc then
+						local okH, h = pcall(rage.get_hitchance, enemy, "head")
+						if okH then baseHC = h end
+					end
+					if sCfg.los and _I then
+						local headPos = entity.get_player_hitbox_position(enemy, "head")
+						local frac = _bw(_I, headPos, now)
+						if frac then
+							losBonus = frac >= 0.95 and 30 or (frac >= 0.75 and 5 or -40)
+						end
+					end
+
+					local bestAngle, bestScore = nil, -math.huge
+					for c = 1, #cands do
+						local ang = cands[c]
+						local sc = _cP(enemy, ang, _I, rec, sCfg, baseDmg, baseHC, losBonus, now)
+						if sc > bestScore then
+							bestScore = sc
+							bestAngle = ang
+						end
+					end
+
+					local chosen = bestAngle or 0
+					rec.cache_angle = chosen
+					rec.cache_until = now + sCfg.cacheSec
+					rec.confidence = _M(bestScore - 70, 0, 100)
+					_db(enemy, rec, chosen, sCfg)
+				end
+			end
+		end
+
+		for slot, rec in pairs(_E) do
+			if not seen[slot] and (now - (rec.last_seen or 0)) > 4 then
+				if rec.player then _cK(rec.player, rec) end
+				_E[slot] = nil
+			end
+		end
+	end)
+
+	client.set_event_callback("aim_fire", function(e)
+		if not e or e.target == nil then return end
+		_G.shots = _G.shots + 1
+		local rec = _bJ(e.target)
+		if e.id ~= nil then _F[e.id] = { slot = e.target, angle = rec.last_angle or 0 } end
+	end)
+	client.set_event_callback("aim_hit", function(e)
+		if not e or e.target == nil then return end
+		_G.hits = _G.hits + 1
+		local rec = _bJ(e.target)
+		rec.misses = 0; rec.hits = rec.hits + 1
+		rec.last_hit_angle = rec.last_angle; rec.last_hit_time = globals.realtime()
+		rec.bad = {}; rec.cache_angle = nil; rec.confidence = 100
+		local recShot = e.id ~= nil and _F[e.id] or nil
+		if recShot then
+			local k = _Q(recShot.angle)
+			local a = _G.angles[k] or { shots = 0, hits = 0 }
+			a.shots = a.shots + 1; a.hits = a.hits + 1
+			_G.angles[k] = a; _F[e.id] = nil
+		end
+	end)
+	client.set_event_callback("aim_miss", function(e)
+		if not e or e.target == nil then return end
+		_G.misses = _G.misses + 1
+		if e.reason == "resolver" then _G.resolver_misses = _G.resolver_misses + 1 end
+		local rec = _bJ(e.target)
+		if e.reason == "resolver" then
+			rec.misses = rec.misses + 1; rec.last_miss_time = globals.realtime(); rec.last_hit_angle = nil
+			if rec.last_angle then rec.bad[_Q(rec.last_angle)] = true end
+			rec.cache_angle = nil; rec.confidence = _M((rec.confidence or 0) - _r:get(), 0, 100)
+		end
+		local recShot = e.id ~= nil and _F[e.id] or nil
+		if recShot then
+			if e.reason == "resolver" then
+				local k = _Q(recShot.angle)
+				local a = _G.angles[k] or { shots = 0, hits = 0 }
+				a.shots = a.shots + 1; _G.angles[k] = a
+			end
+			_F[e.id] = nil
+		end
+	end)
+	client.set_event_callback("round_start", function()
+		_cM(); _E = {}; _F = {}
+		_G = { shots = 0, hits = 0, misses = 0, resolver_misses = 0, angles = {} }
+	end)
+
+	local function _dP(idx)
+		local obj = _J[idx]
+		if not obj then
+			obj = Drawing.new("Text")
+			obj.Size = 13; obj.Font = Drawing.Fonts.Monospace; obj.ZIndex = 10; obj.Visible = false
+			pcall(function() obj.Outline = true end)
+			_J[idx] = obj
+		end
+		return obj
+	end
+
+	local hudLines = {}
+	local lastHudBuild = 0
+	local function rebuildHudLines()
+		local acc = _G.shots > 0 and (_G.hits / _G.shots * 100) or 0
+		local count, jitterOn, maxConf = 0, "OFF", 0
+		for _, rec in pairs(_E) do
+			count = count + 1
+			if rec.jitter then jitterOn = "ON" end
+			if (rec.confidence or 0) > maxConf then maxConf = rec.confidence end
+		end
+		hudLines = {
+			{ string.format("prediction | shots %d | hits %d | acc %.1f%% | res-miss %d", _G.shots, _G.hits, acc, _G.resolver_misses), color(255, 255, 255) },
+			{ string.format("targets %d | mode %s | seq %s | jitter %s | conf %d", count, _k:get(), _l:get(), jitterOn, math.floor(maxConf)), color(150, 210, 255) },
+		}
+		local top = {}
+		for k, v in pairs(_G.angles) do
+			if v.shots >= 2 then top[#top + 1] = { key = k, a = v, rate = v.hits / v.shots } end
+		end
+		table.sort(top, function(a, b) return a.rate ~= b.rate and a.rate > b.rate or a.a.shots > b.a.shots end)
+		for i = 1, math.min(#top, 3) do
+			local it = top[i]
+			hudLines[#hudLines + 1] = { string.format("angle %+d | %d/%d | %.0f%%", it.key, it.a.hits, it.a.shots, it.rate * 100), color(160, 255, 180) }
+		end
+	end
+
+	client.set_event_callback("paint", function()
+		if not _A:get() or not _e:get() then
+			for i = 1, #_J do _J[i].Visible = false end
+			return
+		end
+		local now = globals.realtime()
+		if now - lastHudBuild > 0.15 then
+			lastHudBuild = now
+			rebuildHudLines()
+		end
+		local x, y = _B:get(), _C:get()
+		for i = 1, #hudLines do
+			local obj = _dP(i)
+			obj.Text = hudLines[i][1]; obj.Color = hudLines[i][2]
+			obj.Position = vector(x, y + (i - 1) * 15); obj.Visible = true
+		end
+		for i = #hudLines + 1, #_J do _J[i].Visible = false end
+	end)
+
+	client.set_event_callback("shutdown", function()
+		_cM(); _E = {}; _F = {}
+		for i = 1, #_J do pcall(function() _J[i]:Remove() end) end
+		_J = {}
+	end)
+end
